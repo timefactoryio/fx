@@ -1,6 +1,7 @@
 package fx
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"net/http"
@@ -11,15 +12,67 @@ import (
 	"github.com/timefactoryio/fx/zero"
 )
 
-func TestStartReturnsListenError(t *testing.T) {
-	if err := NewFx().Start("localhost", ""); err == nil {
-		t.Fatal("Start accepted a listen address without a port")
+func TestHandlerSnapshotsLiteralResource(t *testing.T) {
+	f := NewFx().(*fx)
+	resource := zero.N{{Meta: map[string]string{"name": "assets/{name}"}, Data: []byte("original")}}
+	f.Output(resource)
+	want := resource.Encode()
+
+	if err := f.registerRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	handler := cors("", f.mux)
+	resource[0].Data[0] = 'X'
+
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/assets/%7Bname%7D", nil))
+	if res.Code != http.StatusOK {
+		t.Fatalf("literal resource: status = %d", res.Code)
+	}
+	reader, err := gzip.NewReader(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(data, want) {
+		t.Fatalf("expected the original encoded resource, got %q, %v", data, err)
+	}
+
+	res = httptest.NewRecorder()
+	handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/assets/other", nil))
+	if res.Code != http.StatusNotFound {
+		t.Fatalf("unregistered resource: status = %d", res.Code)
+	}
+}
+
+func TestStartReturnsRouteError(t *testing.T) {
+	f := NewFx().(*fx)
+	f.Output(zero.N{{}})
+	mux := f.mux
+	if err := f.Start(""); err == nil || !strings.Contains(err.Error(), "expected a named first entry") {
+		t.Fatalf("Start returned %v, want a route validation error", err)
+	}
+	if f.mux == mux {
+		t.Fatal("failed startup retained a partially registered mux")
+	}
+}
+
+func TestNewFxMuxIsEmpty(t *testing.T) {
+	f := NewFx().(*fx)
+	res := httptest.NewRecorder()
+	f.mux.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/", nil))
+	if res.Code != http.StatusNotFound {
+		t.Fatalf("before startup, GET / returned %d, want 404", res.Code)
 	}
 }
 
 func TestProductionCORSDoesNotAllowLocalOrigins(t *testing.T) {
-	p := &fx{Zero: zero.NewZero()}
-	handler := p.handler("https://timefactory.io")
+	p := NewFx().(*fx)
+	if err := p.registerRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	handler := cors("https://timefactory.io", p.mux)
 	for _, tt := range []struct {
 		origin string
 		want   string
@@ -40,7 +93,7 @@ func TestProductionCORSDoesNotAllowLocalOrigins(t *testing.T) {
 }
 
 func TestHandlerServesResourcesAndActions(t *testing.T) {
-	p := &fx{Zero: zero.NewZero()}
+	p := NewFx().(*fx)
 	const route = "/rebuild"
 	const origin = "http://localhost:1000"
 	const loopback = "http://127.0.0.1:1000"
@@ -51,7 +104,10 @@ func TestHandlerServesResourcesAndActions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler := p.handler(origin)
+	if err := p.registerRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	handler := cors(origin, p.mux)
 	t.Run("frames", func(t *testing.T) {
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/", nil))

@@ -3,7 +3,10 @@ package fx
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 
 	"github.com/timefactoryio/fx/zero"
@@ -11,74 +14,71 @@ import (
 
 type Fx interface {
 	zero.Zero
-	Start(addr, origin string) error
+	Start(origin string) error
 }
 
 type fx struct {
 	zero.Zero
+	mux *http.ServeMux
 }
 
 func NewFx() Fx {
-	return &fx{Zero: zero.NewZero()}
+	return &fx{Zero: zero.NewZero(), mux: http.NewServeMux()}
 }
 
-// Start snapshots the circuit and serves it until the server returns an error.
-// An empty addr defaults to :1001. An empty origin disables cross-origin access.
-func (f *fx) Start(addr, origin string) error {
-	if addr == "" {
-		addr = ":1001"
+// Start snapshots the circuit and serves it on port 1001.
+// An empty origin disables cross-origin access.
+func (f *fx) Start(origin string) error {
+	defer func() { f.mux = http.NewServeMux() }()
+	if err := f.registerRoutes(); err != nil {
+		return err
 	}
-	server := &http.Server{Addr: addr, Handler: f.handler(origin)}
-	return server.ListenAndServe()
+	return http.ListenAndServe(":1001", cors(origin, f.mux))
 }
 
-func (f *fx) handler(origin string) http.Handler {
-	mux := http.NewServeMux()
-	mux.Handle("GET /{$}", f.serveFrames())
-	mux.Handle("GET /", f.servePublic())
-	mux.Handle("POST /", f.servePost())
-	return cors(origin, mux)
+func (f *fx) registerRoutes() error {
+	f.mux.HandleFunc("GET /", http.NotFound)
+	f.mux.HandleFunc("POST /", http.NotFound)
+	f.registerFrames()
+
+	seen := make(map[string]bool)
+	for _, collection := range f.Output() {
+		if len(collection) == 0 || collection[0] == nil || collection[0].Meta["name"] == "" {
+			return fmt.Errorf("output: expected a named first entry")
+		}
+		route := "/" + collection[0].Meta["name"]
+		if clean := path.Clean(route); clean == "/" || (route != clean && route != clean+"/") {
+			return fmt.Errorf("GET %q: expected a canonical resource path", route)
+		}
+		if seen[route] {
+			return fmt.Errorf("GET %q: route already registered", route)
+		}
+		seen[route] = true
+		f.registerResource(exactPath(route), zip(collection.Encode()))
+	}
+
+	for _, post := range f.Posts() {
+		f.registerAction(post[0])
+	}
+	return nil
 }
 
-func (f *fx) serveFrames() http.HandlerFunc {
-	data := zip(f.Frames().Encode())
-	return func(w http.ResponseWriter, r *http.Request) {
+func (f *fx) registerFrames() {
+	f.registerResource("/{$}", zip(f.Frames().Encode()))
+}
+
+func (f *fx) registerResource(pattern string, data []byte) {
+	f.mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Write(data)
-	}
+	})
 }
 
-func (f *fx) servePublic() http.HandlerFunc {
-	entries := f.Output()
-	output := make(map[string][]byte, len(entries))
-	for _, entry := range entries {
-		output[entry[0].Meta["name"]] = zip(entry.Encode())
-	}
-	return func(w http.ResponseWriter, r *http.Request) {
-		data, ok := output[strings.TrimPrefix(r.URL.Path, "/")]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Write(data)
-	}
-}
-
-func (f *fx) servePost() http.HandlerFunc {
-	posts := f.Posts()
-	return func(w http.ResponseWriter, r *http.Request) {
-		route := r.URL.EscapedPath()
-		var callback func()
-		for _, post := range posts {
-			if action := post[0]; action.Meta["name"] == route {
-				callback = action.Callback
-				break
-			}
-		}
-		if callback == nil {
+func (f *fx) registerAction(action *zero.One) {
+	route, callback := action.Meta["name"], action.Callback
+	f.mux.HandleFunc("POST "+exactPath(route), func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() != route {
 			http.NotFound(w, r)
 			return
 		}
@@ -90,7 +90,15 @@ func (f *fx) servePost() http.HandlerFunc {
 		callback()
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func exactPath(route string) string {
+	pattern := (&url.URL{Path: route}).EscapedPath()
+	if strings.HasSuffix(route, "/") {
+		return pattern + "{$}"
 	}
+	return pattern
 }
 
 func cors(origin string, next http.Handler) http.Handler {
