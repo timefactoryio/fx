@@ -7,11 +7,23 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
 
-func (z *zero) Input(uri string) (N, error) {
+func (z *zero) Input(uri string, publish ...bool) (input N, err error) {
+	if len(publish) > 1 {
+		return nil, fmt.Errorf("input: expected at most one publish flag")
+	}
+	if len(publish) == 1 && publish[0] {
+		defer func() {
+			if err == nil && input != nil {
+				z.Output(input)
+			}
+		}()
+	}
+
 	if strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") {
 		return z.payload(uri)
 	}
@@ -60,15 +72,20 @@ func (z *zero) payload(source string) (N, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %q: %w", source, err)
 	}
+	endpoint := resp.Request.URL.Path
+	name := trimExtension(path.Base(endpoint))
+	if endpoint == "" || name == "/" {
+		name = resp.Request.URL.Hostname()
+	}
 	typ := resp.Header.Get("Content-Type")
 	if _, _, err := mime.ParseMediaType(typ); err != nil {
-		typ = mime.TypeByExtension(filepath.Ext(resp.Request.URL.Path))
+		typ = mime.TypeByExtension(path.Ext(endpoint))
 	}
 	if typ == "" {
 		typ = http.DetectContentType(data)
 	}
 	return N{{
-		Meta: map[string]string{"name": source, "type": typ},
+		Meta: map[string]string{"name": name, "type": typ},
 		Data: data,
 	}}, nil
 }
@@ -108,22 +125,22 @@ func (z *zero) dir(path string) (N, error) {
 	return z.normalize(groups), nil
 }
 
-func (z *zero) normalize(groups [][]*One) N {
-	trim := func(name string) string {
-		ext := filepath.Ext(name)
-		if ext == filepath.Base(name) {
-			return name // Preserve extensionless dotfiles.
-		}
-		return strings.TrimSuffix(name, ext)
+func trimExtension(name string) string {
+	ext := path.Ext(name)
+	if ext == path.Base(name) {
+		return name // Preserve extensionless dotfiles.
 	}
+	return strings.TrimSuffix(name, ext)
+}
 
+func (z *zero) normalize(groups [][]*One) N {
 	counts := make(map[string]int)
 	for i, group := range groups {
 		if i > 0 {
 			counts[group[0].Meta["name"]]++
 		}
 		for _, file := range group[1:] {
-			counts[trim(file.Meta["name"])]++
+			counts[trimExtension(file.Meta["name"])]++
 		}
 	}
 
@@ -132,7 +149,7 @@ func (z *zero) normalize(groups [][]*One) N {
 		var sequence *One
 		byName := make(map[string]*One, len(group)-1)
 		for _, file := range group[1:] {
-			if name := trim(file.Meta["name"]); counts[name] == 1 {
+			if name := trimExtension(file.Meta["name"]); counts[name] == 1 {
 				file.Meta["name"] = name
 			}
 			name := filepath.Base(file.Meta["name"])

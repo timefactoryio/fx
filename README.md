@@ -1,18 +1,43 @@
 # FX
 
-FX prepares and serves frames, resource collections, and actions for the
+FX serves frames and named outputs for the
 [Pathless shell](https://github.com/timefactoryio/pathless). The module does
 not import Pathless or serve the shell.
 
-Create a circuit with `fx.NewFx()`. Load and register HTML with `Frame`
-and `Frames`, resources with `Input` and `Output`, and bodyless callbacks
-with `Post`. Finish registration before calling `Start`, which snapshots
-the routes and payloads, then blocks while serving on port `1001`. It returns
-an error if the server stops or cannot start.
+## Usage
 
-`Start("https://app.example")` permits that exact shell origin in CORS
-responses and on requests to POST actions with an `Origin` header. Use the
-public shell origin, not the circuit's own URL. Passing an empty origin grants
-no cross-origin reads and rejects POSTs with an `Origin` header. Requests
-without that header can still reach POST actions; protect privileged
-actions independently.
+```go
+server := fx.NewFx("https://app.example")
+if _, err := server.Frame("home.html", true); err != nil {
+	log.Fatal(err)
+}
+if _, err := server.Input("./assets", true); err != nil {
+	log.Fatal(err)
+}
+if err := server.Start(); err != nil {
+	log.Fatal(err)
+}
+```
+
+Pass the public Pathless shell origin to `NewFx`, not the FX server's URL.
+Call `Start()` once after registration. It snapshots the payloads, encodes and
+gzips them, and serves GET requests on port `1001`. Frames are served at `/`;
+named outputs are served at `/<name>`.
+
+## Frames and outputs
+
+`Frame(source)` loads HTML without registering it. To supply template values,
+set dot-prefixed metadata keys such as `.title` on the returned frame and pass
+it to `Frames(frame)`. `Frame(source, true)` renders and registers immediately.
+Templates insert metadata verbatim and remove the dot-prefixed keys after
+rendering. Use only trusted values. Template errors panic during registration.
+
+`Input(source)` loads a file, directory, or HTTP URL. `Input(source, true)`
+also registers it as an output. HTTP inputs use the last segment of the final
+URL's path without its file extension. A root URL uses the hostname without
+the port.
+
+`Output(input)` registers an input under its first entry's name, replacing
+any previous input with that name. It panics if the first entry has no name.
+`Output()` returns the live map without registering anything. Treat the map
+and registered inputs as read-only.

@@ -8,9 +8,8 @@ import (
 )
 
 type One struct {
-	Meta     map[string]string
-	Data     []byte
-	Callback func()
+	Meta map[string]string
+	Data []byte
 }
 
 type N []*One

@@ -3,10 +3,7 @@ package fx
 import (
 	"bytes"
 	"compress/gzip"
-	"fmt"
 	"net/http"
-	"net/url"
-	"path"
 	"strings"
 
 	"github.com/timefactoryio/fx/zero"
@@ -14,121 +11,72 @@ import (
 
 type Fx interface {
 	zero.Zero
-	Start(origin string) error
+	Start() error
 }
 
 type fx struct {
 	zero.Zero
-	mux *http.ServeMux
+	mux      *http.ServeMux
+	pathless string
 }
 
-func NewFx() Fx {
-	return &fx{Zero: zero.NewZero(), mux: http.NewServeMux()}
+// NewFx creates an FX server that allows cross-origin GETs from the Pathless shell.
+// Pass the shell's public origin as pathless.
+func NewFx(pathless string) Fx {
+	return &fx{Zero: zero.NewZero(), mux: http.NewServeMux(), pathless: pathless}
 }
 
-// Start snapshots the circuit and serves it on port 1001.
-// An empty origin disables cross-origin access.
-func (f *fx) Start(origin string) error {
-	defer func() { f.mux = http.NewServeMux() }()
-	if err := f.registerRoutes(); err != nil {
-		return err
-	}
-	return http.ListenAndServe(":1001", cors(origin, f.mux))
+// Start snapshots registered frames and outputs and serves them on port 1001.
+// Call Start only once per server.
+func (f *fx) Start() error {
+	f.registerRoot(f.Frames())
+	f.registerOutputs(f.Output())
+	return http.ListenAndServe(":1001", f.mux)
 }
 
-func (f *fx) registerRoutes() error {
-	f.mux.HandleFunc("GET /", http.NotFound)
-	f.mux.HandleFunc("POST /", http.NotFound)
-	f.registerFrames()
-
-	seen := make(map[string]bool)
-	for _, collection := range f.Output() {
-		if len(collection) == 0 || collection[0] == nil || collection[0].Meta["name"] == "" {
-			return fmt.Errorf("output: expected a named first entry")
-		}
-		route := "/" + collection[0].Meta["name"]
-		if clean := path.Clean(route); clean == "/" || (route != clean && route != clean+"/") {
-			return fmt.Errorf("GET %q: expected a canonical resource path", route)
-		}
-		if seen[route] {
-			return fmt.Errorf("GET %q: route already registered", route)
-		}
-		seen[route] = true
-		f.registerResource(exactPath(route), zip(collection.Encode()))
-	}
-
-	for _, post := range f.Posts() {
-		f.registerAction(post[0])
-	}
-	return nil
-}
-
-func (f *fx) registerFrames() {
-	f.registerResource("/{$}", zip(f.Frames().Encode()))
-}
-
-func (f *fx) registerResource(pattern string, data []byte) {
-	f.mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Write(data)
+func (f *fx) registerRoot(frames zero.N) {
+	data := gzipPayload(frames)
+	f.mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
+		f.servePayload(w, r, data)
 	})
 }
 
-func (f *fx) registerAction(action *zero.One) {
-	route, callback := action.Meta["name"], action.Callback
-	f.mux.HandleFunc("POST "+exactPath(route), func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() != route {
+func (f *fx) registerOutputs(outputs map[string]zero.N) {
+	payloads := make(map[string][]byte, len(outputs))
+	for name, input := range outputs {
+		payloads[name] = gzipPayload(input)
+	}
+
+	f.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		data, ok := payloads[strings.TrimPrefix(r.URL.Path, "/")]
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.RawQuery != "" || r.URL.ForceQuery ||
-			r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
-			http.Error(w, "expected a POST with no query or body", http.StatusBadRequest)
-			return
-		}
-		callback()
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
+		f.servePayload(w, r, data)
 	})
 }
 
-func exactPath(route string) string {
-	pattern := (&url.URL{Path: route}).EscapedPath()
-	if strings.HasSuffix(route, "/") {
-		return pattern + "{$}"
+func (f *fx) servePayload(w http.ResponseWriter, r *http.Request, data []byte) {
+	header := w.Header()
+	if r.Method != http.MethodGet {
+		header.Set("Allow", http.MethodGet)
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
 	}
-	return pattern
+	header.Set("Access-Control-Allow-Origin", f.pathless)
+	header.Set("Content-Type", "application/octet-stream")
+	header.Set("Content-Encoding", "gzip")
+	w.Write(data)
 }
 
-func cors(origin string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Add("Vary", "Origin")
-		origins := r.Header.Values("Origin")
-		allowed := origin != "" && len(origins) == 1 && origins[0] == origin
-		if allowed {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST")
-		}
-
-		switch {
-		case r.Method == http.MethodOptions:
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPost && len(origins) > 0 && !allowed:
-			http.Error(w, "origin not allowed", http.StatusForbidden)
-		default:
-			next.ServeHTTP(w, r)
-		}
-	})
-}
-
-func zip(data []byte) []byte {
+func gzipPayload(input zero.N) []byte {
 	var buf bytes.Buffer
 	writer, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
 		panic(err)
 	}
-	if _, err := writer.Write(data); err != nil {
+	if _, err := writer.Write(input.Encode()); err != nil {
 		panic(err)
 	}
 	if err := writer.Close(); err != nil {
